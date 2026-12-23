@@ -32,7 +32,7 @@ Este script detecta los bloqueos en tiempo real y desactiva el proxy CDN automat
 1. Consulta la API de [hayahora.futbol](https://hayahora.futbol/) para saber si hay bloqueo activo
 2. Resuelve las IPs de **tus dominios** y comprueba si estan en la lista de bloqueados
 3. Si lo estan, desactiva el proxy via Cloudflare API (nube naranja -> gris)
-4. Cuando el bloqueo termina, reactiva el proxy exactamente como estaba
+4. Cuando el bloqueo termina (3 lecturas seguidas sin bloqueo), reactiva el proxy exactamente como estaba
 
 ## Caracteristicas
 
@@ -42,7 +42,7 @@ Este script detecta los bloqueos en tiempo real y desactiva el proxy CDN automat
 - **Multi-dominio**: gestiona todos tus dominios de Cloudflare a la vez
 - **Notificaciones Telegram**: avisa cuando desactiva y cuando reactiva
 - **Lock file**: previene ejecuciones concurrentes
-- **Timeout de seguridad**: si hayahora.futbol se cae, restaura el proxy tras 12h maximo
+- **Timeout de seguridad**: si hayahora.futbol se cae, restaura el proxy tras 12h maximo. Si no se cae pero dice que hay bloqueo durante mas de 48h, tambien
 - **DRY_RUN**: modo prueba para verificar sin tocar nada
 - **Docker ready**: Dockerfile incluido para desplegar en Coolify, Railway, etc.
 
@@ -87,6 +87,7 @@ TELEGRAM_CHAT_ID="-123456789"
 DRY_RUN=false            # true = solo detecta, no toca nada
 CHECK_INTERVAL=300       # segundos entre checks (solo Docker)
 MAX_DISABLED_HOURS=12    # maximo tiempo sin proxy si hayahora.futbol cae
+MAX_BLOCKED_HOURS=48     # maximo tiempo sin proxy aunque siga diciendo que hay bloqueo
 ```
 
 El formato de `DOMAINS` es `ZONE_ID:DOMINIO` separados por comas. El script gestiona el dominio y todos sus subdominios.
@@ -119,6 +120,12 @@ En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de e
 
 > **Importante**: el volumen `/app/state` debe persistir entre redeploys para que el script sepa que registros desactivo.
 
+## Tests
+
+```bash
+bash tests/test_toggle.sh    # sin red: curl, dig y el reloj son de mentira
+```
+
 ## Que registros DNS modifica
 
 | Criterio | Valor |
@@ -136,6 +143,9 @@ En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de e
 | Crash mid-enable | Registros rehabilitados se borran del state. Siguiente ejecucion retoma los pendientes |
 | Ejecucion concurrente | Lock file con PID impide doble ejecucion |
 | hayahora.futbol caido | No toca nada (fail-safe). Si el proxy lleva >12h desactivado, lo restaura por timeout |
+| Feed con otro formato o sin ninguna de tus IPs | Se trata como caido: no toca nada, y a las 12h restaura el proxy |
+| El feed dice "bloqueado" mas de 48h (lo real no pasa de 14h) | Restaura el proxy, avisa y no hace caso a los bloqueos durante 24h. Para adelantarlo, borra `state/proxy_disabled_guard.json` |
+| Una entrada del feed se queda colgada en "bloqueado" | Deja de contar a las 30h; los bloqueos nuevos siguen contando |
 | State file corrupto | Se trata como vacio. No rompe nada |
 | Registro eliminado en Cloudflare | Log de error, continua con los demas |
 

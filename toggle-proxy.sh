@@ -306,14 +306,50 @@ fi
 
 log "INFO" "IPs a comprobar: ${our_ips[*]}"
 
+now_epoch="$(date +%s)"
 MAX_DISABLED_SECONDS="${MAX_DISABLED_HOURS:-12}"
 MAX_DISABLED_SECONDS=$((MAX_DISABLED_SECONDS * 3600))
+# Tope aunque hayahora siga diciendo que hay bloqueo. Medido en su historico (oct-dic 2026):
+# el bloqueo mas largo de nuestras IPs duro 11 h, y 14 h contando todo Cloudflare.
+MAX_BLOCKED_SECONDS=$(( ${MAX_BLOCKED_HOURS:-48} * 3600 ))
+# Una entrada bloqueada desde hace mas de 30 h se quedo colgada (alguna, una semana): no cuenta.
+# Menos que el tope, para que una colgada no se lo coma al bloqueo real del dia siguiente.
+STUCK_SECONDS=108000
+HOLD_SECONDS=86400          # tras el tope, tiempo sin hacer caso a los bloqueos del feed
+CLEAR_READS_NEEDED=3        # lecturas seguidas "sin bloqueo" antes de volver a poner el proxy
 
 hayahora_ok=true
 hayahora_data="$(curl -s --max-time 15 "$HAYAHORA_API")" || hayahora_ok=false
 
 if [[ "$hayahora_ok" == "true" ]] && ! echo "$hayahora_data" | jq empty 2>/dev/null; then
     hayahora_ok=false
+fi
+
+# Contar nuestras IPs en el feed y cuantas siguen bloqueadas
+our_ips_json="$(printf '%s\n' "${our_ips[@]}" | jq -R . | jq -s .)"
+JQ_DEFS='
+    def ours: if $ours == ["__CHECK_ALL_CLOUDFLARE__"]
+        then (.description // "" | test("^Cloudflare"))
+        else (.ip as $ip | $ours | index($ip) != null) end;
+    def blocked: (.stateChanges | length > 0) and .stateChanges[-1].state == true
+        and (.stateChanges[-1].timestamp | try (sub(" "; "T") | fromdateiso8601) catch $now) > $now - $stuck;
+'
+feed_query() {
+    echo "$hayahora_data" | jq -r --argjson ours "$our_ips_json" --argjson now "$now_epoch" \
+        --argjson stuck "$STUCK_SECONDS" "${JQ_DEFS} $1"
+}
+
+if [[ "$hayahora_ok" == "true" ]]; then
+    known_count="" blocked_count=""
+    counts="$(feed_query '[.data[] | select(ours)] | "\(length) \(map(select(blocked)) | length)"' 2>/dev/null)" || counts=""
+    read -r known_count blocked_count <<< "$counts" || true
+    if [[ -z "$blocked_count" ]]; then
+        log "WARN" "El feed ha cambiado de formato o viene incompleto. Se trata como caido."
+        hayahora_ok=false
+    elif [[ "$existing_state_len" -gt 0 && "$known_count" -eq 0 ]]; then
+        log "WARN" "El feed no trae ninguna de nuestras IPs: no dice si el bloqueo ha terminado. Se trata como caido."
+        hayahora_ok=false
+    fi
 fi
 
 if [[ "$hayahora_ok" == "false" ]]; then
@@ -341,7 +377,6 @@ if [[ "$hayahora_ok" == "false" ]]; then
         log "WARN" "No se pudo parsear disabled_at='$oldest_ts'. Esperando sin cambios."
         exit 0
     fi
-    now_epoch="$(date +%s)"
     elapsed=$(( now_epoch - oldest_epoch ))
 
     if [[ "$elapsed" -ge "$MAX_DISABLED_SECONDS" ]]; then
@@ -357,14 +392,6 @@ else
     # Hayahora funciona: comprobar bloqueo
     if [[ "${our_ips[0]}" == "__CHECK_ALL_CLOUDFLARE__" ]]; then
         # Fallback: sin IPs guardadas, comprobar CUALQUIER bloqueo de Cloudflare
-        blocked_count="$(echo "$hayahora_data" | jq '
-            [.data[]
-             | select(.description | test("^Cloudflare"))
-             | select(.stateChanges | length > 0)
-             | select(.stateChanges[-1].state == true)
-            ] | length
-        ')"
-
         if [[ "$blocked_count" -gt 0 ]]; then
             blocking_active=true
             blocked_details="(check amplio: $blocked_count IPs de Cloudflare bloqueadas)"
@@ -374,27 +401,12 @@ else
             log "INFO" "No hay bloqueos de Cloudflare activos. Se puede rehabilitar."
         fi
     else
-        our_ips_json="$(printf '%s\n' "${our_ips[@]}" | jq -R . | jq -s .)"
-
-        blocked_count="$(echo "$hayahora_data" | jq --argjson ours "$our_ips_json" '
-            [.data[]
-             | select(.ip as $ip | $ours | index($ip))
-             | select(.stateChanges | length > 0)
-             | select(.stateChanges[-1].state == true)
-            ] | length
-        ')"
-
         if [[ "$blocked_count" -gt 0 ]]; then
             blocking_active=true
 
-            blocked_details="$(echo "$hayahora_data" | jq -r --argjson ours "$our_ips_json" '
-                [.data[]
-                 | select(.ip as $ip | $ours | index($ip))
-                 | select(.stateChanges | length > 0)
-                 | select(.stateChanges[-1].state == true)
-                 | "\(.isp) bloqueando \(.ip)"
-                ] | join("; ")
-            ')"
+            # Texto de un tercero: sin marcas y recortado, para que el aviso de Telegram siempre salga
+            blocked_details="$(feed_query '[.data[] | select(ours) | select(blocked) | "\(.isp) bloqueando \(.ip)"]
+                | join("; ") | gsub("[<>&\\n]"; " ") | .[0:600]')"
 
             log "WARN" "BLOQUEO DE NUESTRAS IPs ($blocked_count entradas): $blocked_details"
         else
@@ -415,10 +427,57 @@ if [[ "$state_count" -gt 0 ]]; then
     script_disabled_proxy=true
 fi
 
+# Memoria entre ejecuciones: desde cuando dura el bloqueo, lecturas seguidas sin bloqueo y
+# hasta cuando se ignora el feed.
+GUARD_FILE="${STATE_FILE%.json}_guard.json"
+guard="$(jq -c 'objects' "$GUARD_FILE" 2>/dev/null || true)"
+[[ -n "$guard" ]] || guard='{}'
+guard_get() { echo "$guard" | jq -r --arg k "$1" '(.[$k] | numbers) // 0'; }
+blocked_since="$(guard_get blocked_since)"
+last_blocked="$(guard_get last_blocked)"
+clear_reads="$(guard_get clear_reads)"
+hold_until="$(guard_get hold_until)"
+enable_reason="El bloqueo de LaLiga ha terminado."
+wait_for_clear=false
+
+if [[ "$blocking_active" == "true" ]]; then
+    clear_reads=0
+    if [[ "$now_epoch" -lt "$hold_until" ]]; then
+        log "WARN" "hayahora sigue indicando bloqueo, pero ya se supero el tope. Se ignora $(( (hold_until - now_epoch) / 60 )) min mas."
+        blocking_active=false
+    else
+        # Dos bloqueos separados por menos de 2 h cuentan como uno
+        if [[ "$blocked_since" -eq 0 ]] || [[ "$script_disabled_proxy" == "false" && $((now_epoch - last_blocked)) -gt 7200 ]]; then
+            blocked_since="$now_epoch"
+        fi
+        last_blocked="$now_epoch"
+        if [[ $((now_epoch - blocked_since)) -ge "$MAX_BLOCKED_SECONDS" ]]; then
+            log "WARN" "hayahora indica bloqueo desde hace $(( (now_epoch - blocked_since) / 3600 ))h. Superado el tope de ${MAX_BLOCKED_HOURS:-48}h. Rehabilitando."
+            enable_reason="hayahora.futbol lleva $(( (now_epoch - blocked_since) / 3600 )) h indicando bloqueo, mucho mas de lo normal (maximo visto: 14 h). No se le hara caso durante $((HOLD_SECONDS / 3600)) h. Si el bloqueo es real, borra $(basename "$GUARD_FILE")."
+            blocking_active=false
+            blocked_since=0
+            hold_until=$((now_epoch + HOLD_SECONDS))
+        fi
+    fi
+elif [[ "$script_disabled_proxy" == "true" && "$hayahora_ok" == "true" && "$now_epoch" -ge "$hold_until" ]]; then
+    # Al final de cada jornada el feed parpadea: esperar a que se asiente evita ir y volver
+    clear_reads=$((clear_reads + 1))
+    if [[ "$clear_reads" -lt "$CLEAR_READS_NEEDED" ]]; then wait_for_clear=true; fi
+fi
+
+atomic_write "$GUARD_FILE" "$(jq -nc --argjson s "$blocked_since" --argjson l "$last_blocked" --argjson c "$clear_reads" --argjson h "$hold_until" \
+    '{blocked_since: $s, last_blocked: $l, clear_reads: $c, hold_until: $h}')" || log "WARN" "No se pudo guardar $GUARD_FILE"
+
+if [[ "$wait_for_clear" == "true" ]]; then
+    log "INFO" "Sin bloqueo ($clear_reads de $CLEAR_READS_NEEDED lecturas seguidas). Se espera a confirmarlo."
+    exit 0
+fi
+
 # Matriz de decision:
 #   blocking=true  + state=false → DISABLE (primer bloqueo)
 #   blocking=true  + state=true  → DISABLE (retomar tras crash, saltara los ya hechos)
-#   blocking=false + state=true  → ENABLE
+#   blocking=false + state=true  → ENABLE (tras 3 lecturas seguidas sin bloqueo)
+#   mas de MAX_BLOCKED_HOURS con bloqueo → ENABLE y no hacer caso al feed durante 24 h
 #   blocking=false + state=false → nada
 if [[ "$blocking_active" == "true" ]]; then
     action="disable"
@@ -701,7 +760,7 @@ elif [[ "$action" == "enable" ]]; then
         notify_telegram "$(cat <<EOF
 🟢 <b>Proxy Cloudflare REHABILITADO</b>
 
-El bloqueo de LaLiga ha terminado. Se ha restaurado el proxy (nube gris → naranja) en $record_count registro(s):
+$enable_reason Se ha restaurado el proxy (nube gris → naranja) en $record_count registro(s):
 
 <code>$restored_list</code>
 EOF
