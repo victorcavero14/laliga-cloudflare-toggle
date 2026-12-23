@@ -58,7 +58,7 @@ notify_telegram() {
             "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             -d chat_id="$TELEGRAM_CHAT_ID" \
             -d parse_mode="HTML" \
-            -d text="$message" >/dev/null 2>&1 || {
+            --data-urlencode text="$message" >/dev/null 2>&1 || {
             log "WARN" "No se pudo enviar notificacion de Telegram"
         }
     fi
@@ -320,8 +320,11 @@ STUCK_SECONDS=108000
 HOLD_SECONDS=86400          # tras el tope, tiempo sin hacer caso a los bloqueos del feed
 CLEAR_READS_NEEDED=3        # lecturas seguidas "sin bloqueo" antes de volver a poner el proxy
 
+# El feed pesa 6,3 MB (dic 2026). El tope es muy holgado porque pasarlo cuenta como feed caido.
+MAX_FEED_BYTES=104857600
+
 hayahora_ok=true
-hayahora_data="$(curl -s --max-time 15 "$HAYAHORA_API")" || hayahora_ok=false
+hayahora_data="$(curl -s --fail --max-filesize "$MAX_FEED_BYTES" --max-time 15 "$HAYAHORA_API")" || hayahora_ok=false
 
 if [[ "$hayahora_ok" == "true" ]] && ! echo "$hayahora_data" | jq empty 2>/dev/null; then
     hayahora_ok=false
@@ -407,9 +410,10 @@ else
         if [[ "$blocked_count" -gt 0 ]]; then
             blocking_active=true
 
-            # Texto de un tercero: sin marcas y recortado, para que el aviso de Telegram siempre salga
+            # Texto de un tercero: sin marcas ni caracteres de control y recortado, para que el aviso
+            # de Telegram siempre salga y cada entrada del log sea una sola linea
             blocked_details="$(feed_query '[.data[] | select(ours) | select(blocked) | "\(.isp) bloqueando \(.ip)"]
-                | join("; ") | gsub("[<>&\\n]"; " ") | .[0:600]')"
+                | join("; ") | .[0:600] | gsub("[<>&\\p{C}]"; " ")')"
 
             log "WARN" "BLOQUEO DE NUESTRAS IPs ($blocked_count entradas): $blocked_details"
         else

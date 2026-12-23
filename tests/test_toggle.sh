@@ -27,7 +27,7 @@ cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 args="$*"
 case "$args" in
-    *hayahora.futbol/estado*) [ -f "$T/feed" ] && cat "$T/feed" || exit 28 ;;
+    *hayahora.futbol/estado*) echo "$args" >> "$T/feedcalls"; [ -f "$T/feed" ] && cat "$T/feed" || exit 28 ;;
     *api.telegram.org*) echo "$args" >> "$T/telegram" ;;
     *dns_records/r2*)
         if [ -f "$T/r2" ]; then printf '{"success":true,"result":%s}\n200' "$(cat "$T/r2")"
@@ -143,6 +143,11 @@ check "but a new block still removes the proxy" "false 3" "$(proxied) $(changes)
 
 reset; feed true "$START" 104.16.1.1 '<b>ISP & Co'; run
 check "text from the feed cannot break the message" "1 0" "$(grep -c "ISP" "$T/telegram") $(grep -c '<b>ISP' "$T/telegram")"
+check "and goes encoded" 1 "$(grep -c -e "--data-urlencode text=" "$T/telegram")"
+
+reset; : > "$T/log"; feed true "$START" 104.16.1.1 $'ISP\r\n[2026-01-01 00:00:00] [INFO] fake\e[2J'; run
+check "nor write a line of its own in the log" "1 0 0" "$(grep -c "fake" "$T/log") $(grep -c "^\[2026-01-01" "$T/log") $(tr -d '[:print:]\n' < "$T/log" | LC_ALL=C grep -c $'[\r\e]')"
+check "the feed is downloaded with a size limit" "0" "$(grep -vc -e "--fail --max-filesize [0-9]* " "$T/feedcalls")"
 
 if [[ "$fails" -gt 0 ]]; then tail -20 "$T/log"; echo "$fails failed"; exit 1; fi
 echo "all passed"
