@@ -118,6 +118,8 @@ docker run -d \
 
 En **Coolify**: crear recurso Docker, apuntar al repo, configurar variables de entorno desde la UI, y anadir volumen persistente `/app/state`.
 
+Al arrancar, el contenedor pasa `/app/state` a su usuario sin privilegios (uid 10001) y sigue con el. Si le quitas capabilities, deja `CHOWN`, `SETUID`, `SETGID` y `DAC_OVERRIDE`.
+
 > **Importante**: el volumen `/app/state` debe persistir entre redeploys para que el script sepa que registros desactivo.
 
 ## Tests

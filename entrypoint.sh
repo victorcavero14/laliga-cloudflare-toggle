@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Nada de esto necesita root. El volumen de state puede venir de una version que corria como
+# root: primero se le pasa al usuario app. Si no se puede, se sigue como root, que es mejor
+# que quedarse parado.
+if [[ "$(id -u)" == "0" ]] && chown -R app:app /app/state /app/logs && su-exec app true; then
+    exec su-exec app "$0"
+fi
+
 echo "========================================"
 echo " laliga-cloudflare-toggle"
 echo "========================================"
