@@ -144,10 +144,10 @@ bash tests/test_toggle.sh    # sin red: curl, dig y el reloj son de mentira
 | Ejecucion concurrente | Lock file con PID impide doble ejecucion |
 | hayahora.futbol caido | No toca nada (fail-safe). Si el proxy lleva >12h desactivado, lo restaura por timeout |
 | Feed con otro formato o sin ninguna de tus IPs | Se trata como caido: no toca nada, y a las 12h restaura el proxy |
-| El feed dice "bloqueado" mas de 48h (lo real no pasa de 14h) | Restaura el proxy, avisa y no hace caso a los bloqueos durante 24h. Para adelantarlo, borra `state/proxy_disabled_guard.json` |
+| El feed dice "bloqueado" mas de 48h, seguidas o casi (cada hora libre descuenta dos; lo real no pasa de 14h) | Restaura el proxy, avisa y no hace caso a los bloqueos durante 24h. Para adelantarlo, borra `state/proxy_disabled_guard.json` |
 | Una entrada del feed se queda colgada en "bloqueado" | Deja de contar a las 30h; los bloqueos nuevos siguen contando |
 | State file corrupto | Se trata como vacio. No rompe nada |
-| Registro eliminado en Cloudflare | Log de error, continua con los demas |
+| Registro eliminado en Cloudflare | Se quita de la lista (sale en el aviso) y continua con los demas |
 
 ## Estructura
 

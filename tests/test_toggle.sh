@@ -21,19 +21,23 @@ cat > "$T/bin/dig" <<'EOF'
 [ "$3" = A ] && echo 104.16.1.1
 exit 0
 EOF
-# The feed is $T/feed (missing = down); Cloudflare is one record whose proxied value is $T/proxied.
+# The feed is $T/feed (missing = down); Cloudflare is one record whose proxied value is $T/proxied,
+# and a second one, r2, while $T/r2 exists. Without it, reading r2 fails with $T/r2error.
 cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 args="$*"
 case "$args" in
     *hayahora.futbol/estado*) [ -f "$T/feed" ] && cat "$T/feed" || exit 28 ;;
     *api.telegram.org*) echo "$args" >> "$T/telegram" ;;
+    *dns_records/r2*)
+        if [ -f "$T/r2" ]; then printf '{"success":true,"result":%s}\n200' "$(cat "$T/r2")"
+        else read -r code http < "$T/r2error"; printf '{"success":false,"errors":[{"code":%s}]}\n%s' "$code" "$http"; fi ;;
     *"-X PATCH"*)
         case "$args" in *'"proxied": true'*) echo true > "$T/proxied" ;; *) echo false > "$T/proxied" ;; esac
         cat "$T/proxied" >> "$T/patches"
         printf '{"success":true}\n200' ;;
     *)  rec='{"id":"r1","name":"example.com","type":"A","content":"192.0.2.1","ttl":1,"proxiable":true,"proxied":'"$(cat "$T/proxied")"'}'
-        case "$args" in *per_page*) rec="[$rec]" ;; esac
+        case "$args" in *per_page*) [ -f "$T/r2" ] && rec="$rec,$(cat "$T/r2")"; rec="[$rec]" ;; esac
         printf '{"success":true,"result":%s}\n200' "$rec" ;;
 esac
 EOF
@@ -41,7 +45,7 @@ chmod +x "$T"/bin/*
 
 fails=0
 START=1766000000
-reset() { rm -rf "$T/app/state" "$T/feed"; : > "$T/patches"; : > "$T/telegram"; echo true > "$T/proxied"; echo "$START" > "$T/now"; }
+reset() { rm -rf "$T/app/state" "$T/feed" "$T/r2"; : > "$T/patches"; : > "$T/telegram"; echo true > "$T/proxied"; echo "$START" > "$T/now"; }
 now() { cat "$T/now"; }
 advance() { local t=$(( $(now) + $1 * 60 )); echo "$t" > "$T/now"; }          # minutes
 # feed STATE [SINCE] [IP] [ISP]: one entry, blocked or not since that moment
@@ -102,6 +106,30 @@ check "on and off all the time: it stops at the limit" "true" "$(proxied)"
 n="$(changes)"; for ((h = 0; h < 4; h++)); do feed true; advance 40; run; feed false; runs 4; done
 check "and stays that way" "$n" "$(changes)"
 unset MAX_BLOCKED_HOURS
+
+reset
+for ((h = 0; h < 5; h++)); do feed true; run; advance 480; run; advance 480; run; feed false; runs 3; advance 465; done
+check "16 h of blocks every day never reach the limit" "true 10 0" "$(proxied) $(changes) $(grep -c "mucho mas de lo normal" "$T/telegram")"
+
+reset
+for ((h = 0; h < 2; h++)); do feed true; run; advance 1400; feed true; run; advance 1400; feed true; run; feed false; runs 3; advance 120; done
+check "47 h blocked, 2 h clear, and again: a short pause does not restart the limit" "true 1" "$(proxied) $(grep -c "mucho mas de lo normal" "$T/telegram")"
+
+for error in "81044 404" "10000 403"; do    # deleted from the DNS, or not readable at all
+    reset; echo "$error" > "$T/r2error"
+    echo '{"id":"r2","name":"old.example.com","type":"A","content":"192.0.2.2","ttl":1,"proxiable":true,"proxied":true}' > "$T/r2"
+    feed true; run; rm "$T/r2"; advance 300; run; feed false; runs 4
+    check "a record that cannot be restored ($error) does not stop the others" "true 2" "$(proxied) $(changes)"
+    advance 10080; run; feed true; run
+    check "and next week's block removes the proxy" "false 3" "$(proxied) $(changes)"
+    advance 240; run
+    check "and keeps it removed" "false 3" "$(proxied) $(changes)"
+    if [[ "$error" == 81044* ]]; then
+        check "the message tells the deleted record from the restored one" "1 1" "$(grep -c "naranja) en 1 registro" "$T/telegram") $(grep -c "Ya no existen en Cloudflare: old.example.com" "$T/telegram")"
+    fi
+    rm "$T/feed"; run
+    check "feed down in the middle of the new block: stays as it is" "false 3" "$(proxied) $(changes)"
+done
 
 stuck_and() { cp "$T/feed" "$T/other"; jq -s '{data: (.[0].data + .[1].data)}' "$T/stuck" "$T/other" > "$T/feed"; }
 reset; feed true; run; cp "$T/feed" "$T/stuck"

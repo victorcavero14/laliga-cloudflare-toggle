@@ -222,6 +222,8 @@ cf_api() {
 
     if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
         log "ERROR" "Cloudflare API $method $endpoint -> HTTP $http_code"
+        # 81044: ese registro DNS ya no existe
+        if [[ "$http_code" == "404" ]] && echo "$body" | jq -e '.errors[]? | select(.code == 81044)' >/dev/null 2>&1; then return 44; fi
         return 1
     fi
 
@@ -364,20 +366,21 @@ if [[ "$hayahora_ok" == "false" ]]; then
         exit 0
     fi
 
-    # Comprobar antiguedad del primer registro deshabilitado
-    oldest_ts="$(echo "$current_state" | jq -r '.[0].disabled_at')"
+    # Antiguedad del ultimo registro deshabilitado: el primero puede ser uno de otro bloqueo que
+    # no se pudo restaurar
+    disabled_ts="$(echo "$current_state" | jq -r '.[-1].disabled_at')"
     # disabled_at puede ser epoch (numerico) o ISO 8601 (legacy)
-    if [[ "$oldest_ts" =~ ^[0-9]+$ ]]; then
-        oldest_epoch="$oldest_ts"
+    if [[ "$disabled_ts" =~ ^[0-9]+$ ]]; then
+        disabled_epoch="$disabled_ts"
     else
-        oldest_epoch="$(date -d "$oldest_ts" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%SZ" "$oldest_ts" +%s 2>/dev/null || echo "")"
+        disabled_epoch="$(date -d "$disabled_ts" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%SZ" "$disabled_ts" +%s 2>/dev/null || echo "")"
     fi
     # Si no se pudo parsear, no asumir timeout -- esperar
-    if [[ -z "$oldest_epoch" || "$oldest_epoch" == "0" ]]; then
-        log "WARN" "No se pudo parsear disabled_at='$oldest_ts'. Esperando sin cambios."
+    if [[ -z "$disabled_epoch" || "$disabled_epoch" == "0" ]]; then
+        log "WARN" "No se pudo parsear disabled_at='$disabled_ts'. Esperando sin cambios."
         exit 0
     fi
-    elapsed=$(( now_epoch - oldest_epoch ))
+    elapsed=$(( now_epoch - disabled_epoch ))
 
     if [[ "$elapsed" -ge "$MAX_DISABLED_SECONDS" ]]; then
         log "WARN" "Proxy deshabilitado hace $(( elapsed / 3600 ))h. Superado limite de ${MAX_DISABLED_HOURS:-12}h. Rehabilitando."
@@ -441,19 +444,28 @@ enable_reason="El bloqueo de LaLiga ha terminado."
 wait_for_clear=false
 
 if [[ "$blocking_active" == "true" ]]; then
+    # El bloqueo anterior acabo si el proxy volvio o si, aun quedando algun registro por
+    # restaurar, hubo ya 3 lecturas seguidas sin bloqueo
+    ended=false
+    if [[ "$script_disabled_proxy" == "false" || "$clear_reads" -ge "$CLEAR_READS_NEEDED" ]]; then ended=true; fi
     clear_reads=0
     if [[ "$now_epoch" -lt "$hold_until" ]]; then
         log "WARN" "hayahora sigue indicando bloqueo, pero ya se supero el tope. Se ignora $(( (hold_until - now_epoch) / 60 )) min mas."
         blocking_active=false
     else
-        # Dos bloqueos separados por menos de 2 h cuentan como uno
-        if [[ "$blocked_since" -eq 0 ]] || [[ "$script_disabled_proxy" == "false" && $((now_epoch - last_blocked)) -gt 7200 ]]; then
+        # Dos bloqueos separados por menos de 2 h cuentan como uno. Si pasa mas tiempo, cada hora
+        # libre descuenta dos del tope: lo real (11 h al dia como mucho) empieza siempre de cero.
+        gap=$((now_epoch - last_blocked))
+        if [[ "$blocked_since" -eq 0 ]]; then
             blocked_since="$now_epoch"
+        elif [[ "$ended" == "true" && "$gap" -gt 7200 ]]; then
+            blocked_since=$((blocked_since + 3 * gap))
+            if [[ "$blocked_since" -gt "$now_epoch" ]]; then blocked_since="$now_epoch"; fi
         fi
         last_blocked="$now_epoch"
         if [[ $((now_epoch - blocked_since)) -ge "$MAX_BLOCKED_SECONDS" ]]; then
             log "WARN" "hayahora indica bloqueo desde hace $(( (now_epoch - blocked_since) / 3600 ))h. Superado el tope de ${MAX_BLOCKED_HOURS:-48}h. Rehabilitando."
-            enable_reason="hayahora.futbol lleva $(( (now_epoch - blocked_since) / 3600 )) h indicando bloqueo, mucho mas de lo normal (maximo visto: 14 h). No se le hara caso durante $((HOLD_SECONDS / 3600)) h. Si el bloqueo es real, borra $(basename "$GUARD_FILE")."
+            enable_reason="hayahora.futbol lleva $(( (now_epoch - blocked_since) / 3600 )) h indicando bloqueo casi sin pausas, mucho mas de lo normal (maximo visto: 14 h). No se le hara caso durante $((HOLD_SECONDS / 3600)) h. Si el bloqueo es real, borra $(basename "$GUARD_FILE")."
             blocking_active=false
             blocked_since=0
             hold_until=$((now_epoch + HOLD_SECONDS))
@@ -702,6 +714,9 @@ elif [[ "$action" == "enable" ]]; then
 
     any_error=false
     total_enabled=0
+    total_restored=0
+    restored_list=""
+    gone_names=""
 
     for i in $(seq 0 $((record_count - 1))); do
         zone_id="$(echo "$state_records" | jq -r ".[$i].zone_id")"
@@ -709,15 +724,18 @@ elif [[ "$action" == "enable" ]]; then
         record_name="$(echo "$state_records" | jq -r ".[$i].name")"
 
         # Obtener estado actual del registro en Cloudflare
-        current="$(cf_api GET "/zones/${zone_id}/dns_records/${record_id}")" || {
+        cf_status=0
+        current="$(cf_api GET "/zones/${zone_id}/dns_records/${record_id}")" || cf_status=$?
+        if [[ "$cf_status" -ne 0 && "$cf_status" -ne 44 ]]; then
             log "ERROR" "  No se pudo obtener registro $record_id ($record_name). Saltando."
             any_error=true
             continue
-        }
+        fi
 
-        current_proxied="$(echo "$current" | jq '.result.proxied')"
-
-        if [[ "$current_proxied" == "true" ]]; then
+        if [[ "$cf_status" -eq 44 ]]; then
+            log "WARN" "  [BORRADO] $record_name ya no existe en Cloudflare. Nada que restaurar."
+            gone_names="${gone_names}${record_name} "
+        elif [[ "$(echo "$current" | jq '.result.proxied')" == "true" ]]; then
             log "INFO" "  [SKIP] $record_name ya tiene proxy activo"
         else
             record_type="$(echo "$current" | jq -r '.result.type')"
@@ -742,6 +760,11 @@ elif [[ "$action" == "enable" ]]; then
             fi
         fi
 
+        if [[ "$cf_status" -eq 0 ]]; then
+            total_restored=$((total_restored + 1))
+            restored_list="${restored_list}  - $(echo "$state_records" | jq -r ".[$i].type") ${record_name}"$'\n'
+        fi
+
         # Eliminar este registro del state file INMEDIATAMENTE (crash-safe)
         new_state="$(jq --arg id "$record_id" 'map(select(.record_id != $id))' "$STATE_FILE" 2>/dev/null)" \
             && atomic_write "$STATE_FILE" "$new_state" || {
@@ -756,13 +779,15 @@ elif [[ "$action" == "enable" ]]; then
         rm -f "$STATE_FILE" "${STATE_FILE%.json}_ips.json"
         log "INFO" "Todos los registros restaurados. State file eliminado."
 
-        restored_list="$(echo "$state_records" | jq -r '.[] | "  - \(.type) \(.name)"')"
+        gone_note=""
+        if [[ -n "$gone_names" ]]; then gone_note="Ya no existen en Cloudflare: $gone_names"; fi
         notify_telegram "$(cat <<EOF
 🟢 <b>Proxy Cloudflare REHABILITADO</b>
 
-$enable_reason Se ha restaurado el proxy (nube gris → naranja) en $record_count registro(s):
+$enable_reason Se ha restaurado el proxy (nube gris → naranja) en $total_restored registro(s):
 
-<code>$restored_list</code>
+<code>${restored_list}</code>
+$gone_note
 EOF
 )"
     else
