@@ -320,8 +320,10 @@ STUCK_SECONDS=108000
 HOLD_SECONDS=86400          # tras el tope, tiempo sin hacer caso a los bloqueos del feed
 CLEAR_READS_NEEDED=3        # lecturas seguidas "sin bloqueo" antes de volver a poner el proxy
 
-# El feed pesa 6,3 MB (dic 2026). El tope es muy holgado porque pasarlo cuenta como feed caido.
-MAX_FEED_BYTES=104857600
+# El feed pesa 6,3 MB (dic 2026) y pasarse cuenta como feed caido. Leer 20 MB gasta 233 MB de
+# memoria (80 MB con el de hoy): no lo subas sin subir tambien la del contenedor, 256 MB, porque
+# entonces el sistema mata el script entero y no llega a restaurar el proxy por tiempo.
+MAX_FEED_BYTES=20971520
 
 hayahora_ok=true
 hayahora_data="$(curl -s --fail --max-filesize "$MAX_FEED_BYTES" --max-time 15 "$HAYAHORA_API")" || hayahora_ok=false

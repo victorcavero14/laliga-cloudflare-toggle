@@ -148,6 +148,8 @@ check "and goes encoded" 1 "$(grep -c -e "--data-urlencode text=" "$T/telegram")
 reset; : > "$T/log"; feed true "$START" 104.16.1.1 $'ISP\r\n[2026-01-01 00:00:00] [INFO] fake\e[2J'; run
 check "nor write a line of its own in the log" "1 0 0" "$(grep -c "fake" "$T/log") $(grep -c "^\[2026-01-01" "$T/log") $(tr -d '[:print:]\n' < "$T/log" | LC_ALL=C grep -c $'[\r\e]')"
 check "the feed is downloaded with a size limit" "0" "$(grep -vc -e "--fail --max-filesize [0-9]* " "$T/feedcalls")"
+limit="$(sed -n 's/^MAX_FEED_BYTES=//p' "$ROOT/toggle-proxy.sh")"
+check "over twice the real feed (6.3 MB), and what fits in 256 MB of memory" "yes" "$([[ "$limit" -ge 12600000 && "$limit" -le 21000000 ]] && echo yes || echo "$limit")"
 
 if [[ "$fails" -gt 0 ]]; then tail -20 "$T/log"; echo "$fails failed"; exit 1; fi
 echo "all passed"
